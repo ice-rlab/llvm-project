@@ -39,16 +39,21 @@
 extern bool __memprof_histogram;
 
 namespace __memprof {
+
+// Monotonically increasing counter; each allocation gets a unique ID.
+static atomic_uint64_t global_alloc_id;
+
 namespace {
 using ::llvm::memprof::MemInfoBlock;
 
-void Print(const MemInfoBlock &M, const u64 id, bool print_terse) {
+void Print(const MemInfoBlock &M, const u64 id, bool print_terse,
+           uptr addr = 0) {
   u64 p;
 
   if (print_terse) {
     p = M.TotalSize * 100 / M.AllocCount;
-    Printf("MIB:%llu/%u/%llu.%02llu/%u/%u/", id, M.AllocCount, p / 100, p % 100,
-           M.MinSize, M.MaxSize);
+    Printf("MIB:%llu/%llx/%u/%llu.%02llu/%u/%u/", id, (u64)addr, M.AllocCount,
+           p / 100, p % 100, M.MinSize, M.MaxSize);
     p = M.TotalAccessCount * 100 / M.AllocCount;
     Printf("%llu.%02llu/%llu/%llu/", p / 100, p % 100, M.MinAccessCount,
            M.MaxAccessCount);
@@ -60,6 +65,7 @@ void Print(const MemInfoBlock &M, const u64 id, bool print_terse) {
   } else {
     p = M.TotalSize * 100 / M.AllocCount;
     Printf("Memory allocation stack id = %llu\n", id);
+    Printf("\taddr = 0x%llx\n", (u64)addr);
     Printf("\talloc_count %u, size (ave/min/max) %llu.%02llu / %u / %u\n",
            M.AllocCount, p / 100, p % 100, M.MinSize, M.MaxSize);
     p = M.TotalAccessCount * 100 / M.AllocCount;
@@ -307,7 +313,8 @@ struct Allocator {
   static void PrintCallback(const uptr Key, LockedMemInfoBlock *const &Value,
                             void *Arg) {
     SpinMutexLock l(&Value->mutex);
-    Print(Value->mib, Key, bool(Arg));
+    // Key is the unique alloc ID; addr and stack_id are stored in Value.
+    Print(Value->mib, Value->stack_id, bool(Arg), Value->addr);
   }
 
   // See memprof_mapping.h for an overview on histogram counters.
@@ -389,7 +396,7 @@ struct Allocator {
             return;
           uptr user_beg = ((uptr)m) + kChunkHeaderSize;
           MemInfoBlock newMIB = CreateNewMIB(user_beg, m, user_requested_size);
-          InsertOrMerge(m->alloc_context_id, newMIB, A->MIBMap);
+          InsertOrMerge(m->data_type_id, newMIB, A->MIBMap, m->alloc_context_id, user_beg);
         },
         this);
   }
@@ -477,6 +484,8 @@ struct Allocator {
     m->cpu_id = GetCpuId();
     m->timestamp_ms = GetTimestamp();
     m->alloc_context_id = StackDepotPut(*stack);
+    // +1 so alloc IDs start at 1; AddrHashMap uses 0 as the empty-slot sentinel.
+    m->data_type_id = atomic_fetch_add(&global_alloc_id, 1, memory_order_relaxed) + 1;
 
     uptr size_rounded_down_to_granularity =
         RoundDownTo(size, SHADOW_GRANULARITY);
@@ -518,7 +527,7 @@ struct Allocator {
     if (memprof_inited && atomic_load_relaxed(&constructed) &&
         !atomic_load_relaxed(&destructing)) {
       MemInfoBlock newMIB = this->CreateNewMIB(p, m, user_requested_size);
-      InsertOrMerge(m->alloc_context_id, newMIB, MIBMap);
+      InsertOrMerge(m->data_type_id, newMIB, MIBMap, m->alloc_context_id, p);
     }
 
     MemprofStats &thread_stats = GetCurrentThreadStats();
