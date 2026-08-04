@@ -99,19 +99,51 @@ static int GetCpuId(void) {
   return sched_getcpu();
 }
 
-// Compute the timestamp in ms.
-static int GetTimestamp(void) {
-  // timespec_get will segfault if called from dl_init
+// Return a hardware cycle timestamp on RISC-V.
+// On other architectures, retain the existing millisecond timestamp behavior.
+static u64 GetTimestamp(void) {
+#if defined(__riscv)
+
+#if __riscv_xlen == 64
+  u64 Cycles;
+  asm volatile("rdcycle %0" : "=r"(Cycles));
+  return Cycles;
+
+#elif __riscv_xlen == 32
+  u32 HighBefore;
+  u32 Low;
+  u32 HighAfter;
+
+  // Read the 64-bit cycle counter consistently on RV32. Retry if the upper
+  // half changes while reading the lower half.
+  do {
+    asm volatile("rdcycleh %0" : "=r"(HighBefore));
+    asm volatile("rdcycle %0" : "=r"(Low));
+    asm volatile("rdcycleh %0" : "=r"(HighAfter));
+  } while (HighBefore != HighAfter);
+
+  return (static_cast<u64>(HighAfter) << 32) | Low;
+
+#else
+#error "Unsupported RISC-V XLEN"
+#endif
+
+#else
+  // timespec_get will segfault if called from dl_init.
   if (!memprof_timestamp_inited) {
-    // By returning 0, this will be effectively treated as being
-    // timestamped at memprof init time (when memprof_init_timestamp_s
-    // is initialized).
+    // Returning 0 treats this as being timestamped at MemProf initialization,
+    // when memprof_init_timestamp_s is initialized.
     return 0;
   }
-  timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  return (ts.tv_sec - memprof_init_timestamp_s) * 1000 + ts.tv_nsec / 1000000;
+
+  timespec Ts;
+  clock_gettime(CLOCK_REALTIME, &Ts);
+
+  return static_cast<u64>(Ts.tv_sec - memprof_init_timestamp_s) * 1000 +
+         static_cast<u64>(Ts.tv_nsec) / 1000000;
+#endif
 }
+
 
 static MemprofAllocator &get_allocator();
 
@@ -132,17 +164,20 @@ static MemprofAllocator &get_allocator();
 constexpr uptr kMaxAllowedMallocBits = 40;
 
 // Should be no more than 32-bytes
+// TODO-MW: THis should probably be a packed struct with bits instead of what we have right now
 struct ChunkHeader {
   // 1-st 4 bytes.
   u32 alloc_context_id;
   // 2-nd 4 bytes
-  u32 cpu_id;
+  // Bits [30:0]: CPU ID TODO-MW: What should max CPU-ID be?
+  // Bit  [31]:   allocation came from memalign
+  u32 cpu_id_and_flags;
   // 3-rd 4 bytes
-  u32 timestamp_ms;
+  u64 timestamp_cycles;
   // 4-th 4 bytes
   // Note only 1 bit is needed for this flag if we need space in the future for
   // more fields.
-  u32 from_memalign;
+  // u32 from_memalign; // moved into cpu_id and flags
   // 5-th and 6-th 4 bytes
   // The max size of an allocation is 2^40 (kMaxAllowedMallocSize), so this
   // could be shrunk to kMaxAllowedMallocBits if we need space in the future for
@@ -153,6 +188,33 @@ struct ChunkHeader {
   u64 data_type_id; // TODO: hash of type name
 };
 
+static constexpr u32 kFromMemalignMask = 1U << 31;
+static constexpr u32 kCpuIdMask = ~kFromMemalignMask;
+
+static inline u32 GetAllocCpuId(const ChunkHeader *Header) {
+  return Header->cpu_id_and_flags & kCpuIdMask;
+}
+
+static inline bool IsFromMemalign(const ChunkHeader *Header) {
+  return Header->cpu_id_and_flags & kFromMemalignMask;
+}
+
+static inline void SetAllocCpuId(ChunkHeader *Header, u32 CpuId) {
+  DCHECK_EQ(CpuId & ~kCpuIdMask, 0U);
+
+  Header->cpu_id_and_flags =
+      (Header->cpu_id_and_flags & ~kCpuIdMask) |
+      (CpuId & kCpuIdMask);
+}
+
+
+static inline void SetMemAlign(ChunkHeader *Header, bool FromMemalign) {
+  if (FromMemalign)
+    Header->cpu_id_and_flags |= kFromMemalignMask;
+  else
+    Header->cpu_id_and_flags &= ~kFromMemalignMask;
+}
+
 static const uptr kChunkHeaderSize = sizeof(ChunkHeader);
 COMPILER_CHECK(kChunkHeaderSize == 32);
 
@@ -162,7 +224,7 @@ struct MemprofChunk : ChunkHeader {
     return atomic_load(&user_requested_size, memory_order_relaxed);
   }
   void *AllocBeg() {
-    if (from_memalign)
+    if (IsFromMemalign(this))
       return get_allocator().GetBlockBegin(reinterpret_cast<void *>(this));
     return reinterpret_cast<void *>(this);
   }
@@ -341,7 +403,7 @@ struct Allocator {
           *((u8 *)HISTOGRAM_MEM_TO_SHADOW(p + HISTOGRAM_GRANULARITY * i));
       ((uint64_t *)Histogram)[i] = (uint64_t)Counter;
     }
-    MemInfoBlock newMIB(user_size, c, m->timestamp_ms, curtime, m->cpu_id,
+    MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime, GetAllocCpuId(m),
                         GetCpuId(), Histogram, HistogramSize);
     return newMIB;
   }
@@ -350,7 +412,7 @@ struct Allocator {
                                                    u64 user_size) {
     u64 c = GetShadowCount(p, user_size);
     long curtime = GetTimestamp();
-    MemInfoBlock newMIB(user_size, c, m->timestamp_ms, curtime, m->cpu_id,
+    MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime, GetAllocCpuId(m),
                         GetCpuId(), 0, 0);
     return newMIB;
   }
@@ -478,11 +540,13 @@ struct Allocator {
     CHECK_LE(user_end, alloc_end);
     uptr chunk_beg = user_beg - kChunkHeaderSize;
     MemprofChunk *m = reinterpret_cast<MemprofChunk *>(chunk_beg);
-    m->from_memalign = alloc_beg != chunk_beg;
+    SetMemAlign(m, alloc_beg != chunk_beg);
+    // m->from_memalign = alloc_beg != chunk_beg;
+
     CHECK(size);
 
-    m->cpu_id = GetCpuId();
-    m->timestamp_ms = GetTimestamp();
+    SetAllocCpuId(m, GetCpuId());
+    m->timestamp_cycles = GetTimestamp();
     m->alloc_context_id = StackDepotPut(*stack);
     // +1 so alloc IDs start at 1; AddrHashMap uses 0 as the empty-slot sentinel.
     m->data_type_id = atomic_fetch_add(&global_alloc_id, 1, memory_order_relaxed) + 1;
