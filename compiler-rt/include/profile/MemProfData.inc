@@ -123,8 +123,8 @@ MemInfoBlock() {
 #undef MIBEntryDef
 }
 
-MemInfoBlock(uint32_t Size, uint64_t AccessCount, uint32_t AllocTs,
-             uint32_t DeallocTs, uint32_t AllocCpu, uint32_t DeallocCpu,
+MemInfoBlock(uint32_t Size, uint64_t AccessCount, uint64_t AllocTs,
+             uint64_t DeallocTs, uint32_t AllocCpu, uint32_t DeallocCpu,
              uintptr_t Histogram, uint32_t HistogramSize)
     : MemInfoBlock() {
   AllocCount = 1U;

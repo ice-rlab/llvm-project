@@ -101,11 +101,12 @@ static int GetCpuId(void) {
 
 // Return a hardware cycle timestamp on RISC-V.
 // On other architectures, retain the existing millisecond timestamp behavior.
-static u64 GetTimestamp(void) {
+static inline u64 GetTimestamp(void) {
 #if defined(__riscv)
 
 #if __riscv_xlen == 64
   u64 Cycles;
+
   asm volatile("rdcycle %0" : "=r"(Cycles));
   return Cycles;
 
@@ -392,7 +393,7 @@ struct Allocator {
                                                 u64 user_size) {
 
     u64 c = GetShadowCountHistogram(p, user_size);
-    long curtime = GetTimestamp();
+    u64 curtime = GetTimestamp();
     uint32_t HistogramSize =
         RoundUpTo(user_size, HISTOGRAM_GRANULARITY) / HISTOGRAM_GRANULARITY;
     uintptr_t Histogram =
@@ -411,7 +412,7 @@ struct Allocator {
   static MemInfoBlock CreateNewMIBWithoutHistogram(uptr p, MemprofChunk *m,
                                                    u64 user_size) {
     u64 c = GetShadowCount(p, user_size);
-    long curtime = GetTimestamp();
+    u64 curtime = GetTimestamp();
     MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime, GetAllocCpuId(m),
                         GetCpuId(), 0, 0);
     return newMIB;
