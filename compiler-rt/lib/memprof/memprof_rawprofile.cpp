@@ -21,67 +21,66 @@ using SegmentEntry = ::llvm::memprof::SegmentEntry;
 using Header = ::llvm::memprof::Header;
 namespace {
 
-  // Keep this in sync with the MIB-ID encoding/decoding used by the reader.
-  // The low 39 bits contain the StackDepot stack ID.
-  static constexpr u64 StackIdBits = 39;
-  static constexpr u64 StackIdMask = (1ULL << StackIdBits) - 1;
-  
-  static inline u64 GetStackIdFromMIBId(uptr MIBId) {
-    return static_cast<u64>(MIBId) & StackIdMask;
+// Keep this in sync with the MIB-ID encoding/decoding used by the reader.
+// The low 39 bits contain the StackDepot stack ID.
+static constexpr u64 StackIdBits = 39;
+static constexpr u64 StackIdMask = (1ULL << StackIdBits) - 1;
+
+static inline u64 GetStackIdFromMIBId(uptr MIBId) {
+  return static_cast<u64>(MIBId) & StackIdMask;
+}
+
+template <class T> char *WriteBytes(const T &Pod, char *Buffer) {
+  *(T *)Buffer = Pod;
+  return Buffer + sizeof(T);
+}
+
+struct MIBSerializationEntry {
+  uptr mib_id;
+  u64 stack_id;
+};
+
+using MIBSerializationEntries = Vector<MIBSerializationEntry>;
+
+void RecordMIBEntry(const uptr MIBId, LockedMemInfoBlock *const &MIB,
+                    void *Arg) {
+  auto *Entries = reinterpret_cast<MIBSerializationEntries *>(Arg);
+
+  SpinMutexLock Lock(&MIB->mutex);
+
+  // The map is keyed by a unique MIB ID for each allocation.
+  // The StackDepot ID is encoded in the low bits of that MIB ID.
+  const u64 StackId = GetStackIdFromMIBId(MIBId);
+  const StackTrace St = StackDepotGet(StackId);
+
+  CHECK_NE(MIBId, 0U);
+  CHECK_NE(StackId, 0U);
+  CHECK(St.trace != nullptr);
+  CHECK_GT(St.size, 0U);
+
+  Entries->PushBack({MIBId, StackId});
+}
+
+bool ContainsStackId(const Vector<u64> &StackIds, u64 StackId) {
+  for (uptr I = 0; I < StackIds.Size(); ++I) {
+    if (StackIds[I] == StackId)
+      return true;
   }
-  
-  template <class T>
-  char *WriteBytes(const T &Pod, char *Buffer) {
-    *(T *)Buffer = Pod;
-    return Buffer + sizeof(T);
+
+  return false;
+}
+
+void BuildUniqueStackIds(const MIBSerializationEntries &Entries,
+                         Vector<u64> &StackIds) {
+  for (uptr I = 0; I < Entries.Size(); ++I) {
+    const u64 StackId = Entries[I].stack_id;
+
+    if (!ContainsStackId(StackIds, StackId))
+      StackIds.PushBack(StackId);
   }
-  
-  struct MIBSerializationEntry {
-    uptr mib_id;
-    u64 stack_id;
-  };
-  
-  using MIBSerializationEntries = Vector<MIBSerializationEntry>;
-  
-  void RecordMIBEntry(const uptr MIBId, LockedMemInfoBlock *const &MIB,
-                      void *Arg) {
-    auto *Entries = reinterpret_cast<MIBSerializationEntries *>(Arg);
-  
-    SpinMutexLock Lock(&MIB->mutex);
-  
-    // The map is keyed by a unique MIB ID for each allocation.
-    // The StackDepot ID is encoded in the low bits of that MIB ID.
-    const u64 StackId = GetStackIdFromMIBId(MIBId);
-    const StackTrace St = StackDepotGet(StackId);
-  
-    CHECK_NE(MIBId, 0U);
-    CHECK_NE(StackId, 0U);
-    CHECK(St.trace != nullptr);
-    CHECK_GT(St.size, 0U);
-  
-    Entries->PushBack({MIBId, StackId});
-  }
-  
-  bool ContainsStackId(const Vector<u64> &StackIds, u64 StackId) {
-    for (uptr I = 0; I < StackIds.Size(); ++I) {
-      if (StackIds[I] == StackId)
-        return true;
-    }
-  
-    return false;
-  }
-  
-  void BuildUniqueStackIds(const MIBSerializationEntries &Entries,
-                           Vector<u64> &StackIds) {
-    for (uptr I = 0; I < Entries.Size(); ++I) {
-      const u64 StackId = Entries[I].stack_id;
-  
-      if (!ContainsStackId(StackIds, StackId))
-        StackIds.PushBack(StackId);
-    }
-  }
-  
-  } // namespace
+}
+
+} // namespace
 
 u64 SegmentSizeBytes(ArrayRef<LoadedModule> Modules) {
   u64 NumSegmentsToRecord = 0;
@@ -206,54 +205,54 @@ void SerializeStackToBuffer(const Vector<u64> &StackIds,
 //       ---- AccessHistogram Entry AccessHistogramSize - 1
 // ----------
 void SerializeMIBInfoToBuffer(MIBMapTy &MIBMap,
-  const MIBSerializationEntries &Entries,
-  const u64 ExpectedNumBytes, char *&Buffer) {
-char *Ptr = Buffer;
+                              const MIBSerializationEntries &Entries,
+                              const u64 ExpectedNumBytes, char *&Buffer) {
+  char *Ptr = Buffer;
 
-const u64 NumEntries = Entries.Size();
-Ptr = WriteBytes(NumEntries, Ptr);
+  const u64 NumEntries = Entries.Size();
+  Ptr = WriteBytes(NumEntries, Ptr);
 
-for (u64 I = 0; I < NumEntries; ++I) {
-const uptr MIBId = Entries[I].mib_id;
-const u64 StackId = Entries[I].stack_id;
+  for (u64 I = 0; I < NumEntries; ++I) {
+    const uptr MIBId = Entries[I].mib_id;
+    const u64 StackId = Entries[I].stack_id;
 
-MIBMapTy::Handle H(&MIBMap, MIBId,
-/*remove=*/true,
-/*create=*/false);
+    MIBMapTy::Handle H(&MIBMap, MIBId,
+                       /*remove=*/true,
+                       /*create=*/false);
 
-CHECK(H.exists());
+    CHECK(H.exists());
 
-LockedMemInfoBlock *LMIB = *H;
-CHECK(LMIB != nullptr);
+    LockedMemInfoBlock *LMIB = *H;
+    CHECK(LMIB != nullptr);
 
-SpinMutexLock Lock(&LMIB->mutex);
+    SpinMutexLock Lock(&LMIB->mutex);
 
-// Verify that the serialized stack ID agrees with the stack ID encoded
-// in this per-allocation MIB ID.
-CHECK_EQ(GetStackIdFromMIBId(MIBId), StackId);
+    // Verify that the serialized stack ID agrees with the stack ID encoded
+    // in this per-allocation MIB ID.
+    CHECK_EQ(GetStackIdFromMIBId(MIBId), StackId);
 
-// Each MIB record is still prefixed by its caller-context StackDepot ID.
-Ptr = WriteBytes(StackId, Ptr);
+    // Each MIB record is still prefixed by its caller-context StackDepot ID.
+    Ptr = WriteBytes(StackId, Ptr);
 
-// FIXME: We unnecessarily serialize the AccessHistogram pointer. Adding a
-// serialization schema will fix this issue. See also FIXME in
-// deserialization.
-auto &MIB = LMIB->mib;
+    // FIXME: We unnecessarily serialize the AccessHistogram pointer. Adding a
+    // serialization schema will fix this issue. See also FIXME in
+    // deserialization.
+    auto &MIB = LMIB->mib;
 
-Ptr = WriteBytes(MIB, Ptr);
+    Ptr = WriteBytes(MIB, Ptr);
 
-for (u64 J = 0; J < MIB.AccessHistogramSize; ++J) {
-const u64 HistogramEntry =
-reinterpret_cast<u64 *>(MIB.AccessHistogram)[J];
-Ptr = WriteBytes(HistogramEntry, Ptr);
-}
+    for (u64 J = 0; J < MIB.AccessHistogramSize; ++J) {
+      const u64 HistogramEntry =
+          reinterpret_cast<u64 *>(MIB.AccessHistogram)[J];
+      Ptr = WriteBytes(HistogramEntry, Ptr);
+    }
 
-if (MIB.AccessHistogramSize > 0)
-InternalFree(reinterpret_cast<void *>(MIB.AccessHistogram));
-}
+    if (MIB.AccessHistogramSize > 0)
+      InternalFree(reinterpret_cast<void *>(MIB.AccessHistogram));
+  }
 
-CHECK(ExpectedNumBytes >= static_cast<u64>(Ptr - Buffer) &&
-"Expected num bytes != actual bytes written");
+  CHECK(ExpectedNumBytes >= static_cast<u64>(Ptr - Buffer) &&
+        "Expected num bytes != actual bytes written");
 }
 
 // Format
@@ -308,18 +307,15 @@ u64 SerializeToRawProfile(MIBMapTy &MIBMap, ArrayRef<LoadedModule> Modules,
 
   MIBSerializationEntries Entries;
 
-  MIBMap.ForEach(RecordMIBEntry,
-                 reinterpret_cast<void *>(&Entries));
-  
+  MIBMap.ForEach(RecordMIBEntry, reinterpret_cast<void *>(&Entries));
+
   Vector<u64> StackIds;
   BuildUniqueStackIds(Entries, StackIds);
   // The first 8b are for the total number of MIB records. Each MIB record is
   // preceded by a 8b stack id which is associated with stack frames in the next
   // section.
   const u64 NumMIBInfoBytes = RoundUpTo(
-    sizeof(u64) +
-        Entries.Size() * (sizeof(u64) + sizeof(MemInfoBlock)),
-    8);
+      sizeof(u64) + Entries.Size() * (sizeof(u64) + sizeof(MemInfoBlock)), 8);
 
   // Get Number of AccessHistogram entries in total
   u64 TotalAccessHistogramEntries = 0;
@@ -358,8 +354,8 @@ u64 SerializeToRawProfile(MIBMapTy &MIBMap, ArrayRef<LoadedModule> Modules,
   SerializeSegmentsToBuffer(Modules, NumSegmentBytes, Ptr);
   Ptr += NumSegmentBytes;
 
-  SerializeMIBInfoToBuffer(MIBMap, Entries, 
-                           NumMIBInfoBytes + NumHistogramBytes, Ptr);
+  SerializeMIBInfoToBuffer(MIBMap, Entries, NumMIBInfoBytes + NumHistogramBytes,
+                           Ptr);
   Ptr += NumMIBInfoBytes + NumHistogramBytes;
 
   SerializeStackToBuffer(StackIds, NumStackBytes, Ptr);

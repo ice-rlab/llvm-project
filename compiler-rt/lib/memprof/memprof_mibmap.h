@@ -21,7 +21,7 @@ typedef __sanitizer::AddrHashMap<LockedMemInfoBlock *, 200003> MIBMapTy;
 // Insert a new MemInfoBlock or merge with an existing block identified by the
 // stack id.
 void InsertOrMerge(uptr MIBId, u64 StackId,
-  const ::llvm::memprof::MemInfoBlock &Block, MIBMapTy &Map);
+                   const ::llvm::memprof::MemInfoBlock &Block, MIBMapTy &Map);
 
 } // namespace __memprof
 

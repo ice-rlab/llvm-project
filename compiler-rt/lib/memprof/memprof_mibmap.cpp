@@ -18,28 +18,27 @@
 namespace __memprof {
 using ::llvm::memprof::MemInfoBlock;
 
-void InsertOrMerge(const uptr Id, const u64 StackId,
-  const MemInfoBlock &Block, MIBMapTy &Map) {
-CHECK_NE(Id, 0U);
-CHECK_NE(StackId, 0U);
+void InsertOrMerge(const uptr Id, const u64 StackId, const MemInfoBlock &Block,
+                   MIBMapTy &Map) {
+  CHECK_NE(Id, 0U);
+  CHECK_NE(StackId, 0U);
 
-MIBMapTy::Handle H(&Map, Id,
-    /*remove=*/false,
-    /*create=*/true);
+  MIBMapTy::Handle H(&Map, Id,
+                     /*remove=*/false,
+                     /*create=*/true);
 
-CHECK(H.created());
+  CHECK(H.created());
 
-LockedMemInfoBlock *LMIB =
-reinterpret_cast<LockedMemInfoBlock *>(
-InternalAlloc(sizeof(LockedMemInfoBlock)));
+  LockedMemInfoBlock *LMIB = reinterpret_cast<LockedMemInfoBlock *>(
+      InternalAlloc(sizeof(LockedMemInfoBlock)));
 
-CHECK(LMIB != nullptr);
+  CHECK(LMIB != nullptr);
 
-LMIB->mutex.Init();
-LMIB->stack_id = StackId;
-LMIB->mib = Block;
+  LMIB->mutex.Init();
+  LMIB->stack_id = StackId;
+  LMIB->mib = Block;
 
-*H = LMIB;
+  *H = LMIB;
 }
 
 } // namespace __memprof

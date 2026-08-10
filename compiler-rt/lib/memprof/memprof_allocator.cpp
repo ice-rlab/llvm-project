@@ -96,53 +96,52 @@ static int GetCpuId(void) {
 // On RISC-V, use the hardware cycle counter.
 // On other architectures, retain the existing millisecond timestamp behavior.
 static inline u64 GetTimestamp(void) {
-  #if defined(__riscv)
-  
-  #if __riscv_xlen == 64
-  
-    u64 Cycles;
-    asm volatile("rdcycle %0" : "=r"(Cycles));
-    return Cycles;
-  
-  #elif __riscv_xlen == 32
-  
-    u32 HighBefore;
-    u32 Low;
-    u32 HighAfter;
-  
-    // Read the 64-bit cycle counter consistently on RV32. Retry if the upper
-    // half changes while reading the lower half.
-    do {
-      asm volatile("rdcycleh %0" : "=r"(HighBefore));
-      asm volatile("rdcycle %0" : "=r"(Low));
-      asm volatile("rdcycleh %0" : "=r"(HighAfter));
-    } while (HighBefore != HighAfter);
-  
-    return (static_cast<u64>(HighAfter) << 32) | Low;
-  
-  #else
-  #error "Unsupported RISC-V XLEN"
-  #endif  // __riscv_xlen
-  
-  #else  // !defined(__riscv)
-  
-    // timespec_get will segfault if called from dl_init.
-    if (!memprof_timestamp_inited) {
-      // By returning 0, this will be effectively treated as being
-      // timestamped at memprof init time (when memprof_init_timestamp_s
-      // is initialized).
-      return 0;
-    }
-  
-    timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (ts.tv_sec - memprof_init_timestamp_s) * 1000 +
-           ts.tv_nsec / 1000000;
-  
-  #endif  // defined(__riscv)
+#if defined(__riscv)
+
+#if __riscv_xlen == 64
+
+  u64 Cycles;
+  asm volatile("rdcycle %0" : "=r"(Cycles));
+  return Cycles;
+
+#elif __riscv_xlen == 32
+
+  u32 HighBefore;
+  u32 Low;
+  u32 HighAfter;
+
+  // Read the 64-bit cycle counter consistently on RV32. Retry if the upper
+  // half changes while reading the lower half.
+  do {
+    asm volatile("rdcycleh %0" : "=r"(HighBefore));
+    asm volatile("rdcycle %0" : "=r"(Low));
+    asm volatile("rdcycleh %0" : "=r"(HighAfter));
+  } while (HighBefore != HighAfter);
+
+  return (static_cast<u64>(HighAfter) << 32) | Low;
+
+#else
+#error "Unsupported RISC-V XLEN"
+#endif // __riscv_xlen
+
+#else // !defined(__riscv)
+
+  // timespec_get will segfault if called from dl_init.
+  if (!memprof_timestamp_inited) {
+    // By returning 0, this will be effectively treated as being
+    // timestamped at memprof init time (when memprof_init_timestamp_s
+    // is initialized).
+    return 0;
   }
-  
-  static MemprofAllocator &get_allocator();
+
+  timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (ts.tv_sec - memprof_init_timestamp_s) * 1000 + ts.tv_nsec / 1000000;
+
+#endif // defined(__riscv)
+}
+
+static MemprofAllocator &get_allocator();
 
 // The memory chunk allocated from the underlying allocator looks like this:
 // H H U U U U U U
@@ -173,7 +172,7 @@ struct ChunkHeader {
   // 4-th 4 bytes
   // Note only 1 bit is needed for this flag if we need space in the future for
   // more fields.
- // u32 from_memalign; // moved into cpu_id and flags
+  // u32 from_memalign; // moved into cpu_id and flags
   // 5-th and 6-th 4 bytes
   // The max size of an allocation is 2^40 (kMaxAllowedMallocSize), so this
   // could be shrunk to kMaxAllowedMallocBits if we need space in the future for
@@ -199,10 +198,8 @@ static inline void SetAllocCpuId(ChunkHeader *Header, u32 CpuId) {
   DCHECK_EQ(CpuId & ~kCpuIdMask, 0U);
 
   Header->cpu_id_and_flags =
-      (Header->cpu_id_and_flags & ~kCpuIdMask) |
-      (CpuId & kCpuIdMask);
+      (Header->cpu_id_and_flags & ~kCpuIdMask) | (CpuId & kCpuIdMask);
 }
-
 
 static inline void SetMemAlign(ChunkHeader *Header, bool FromMemalign) {
   if (FromMemalign)
@@ -373,11 +370,10 @@ struct Allocator {
   }
 
   uptr GetNextMIBId() {
-    const u64 Id =
-        atomic_fetch_add(&next_mib_id, 1, memory_order_relaxed);
-  
+    const u64 Id = atomic_fetch_add(&next_mib_id, 1, memory_order_relaxed);
+
     CHECK_NE(Id, 0U);
-  
+
     return static_cast<uptr>(Id);
   }
 
@@ -411,8 +407,8 @@ struct Allocator {
           *((u8 *)HISTOGRAM_MEM_TO_SHADOW(p + HISTOGRAM_GRANULARITY * i));
       ((uint64_t *)Histogram)[i] = (uint64_t)Counter;
     }
-    MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime, GetAllocCpuId(m),
-                        GetCpuId(), Histogram, HistogramSize);
+    MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime,
+                        GetAllocCpuId(m), GetCpuId(), Histogram, HistogramSize);
     return newMIB;
   }
 
@@ -420,8 +416,8 @@ struct Allocator {
                                                    u64 user_size) {
     u64 c = GetShadowCount(p, user_size);
     u64 curtime = GetTimestamp();
-    MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime, GetAllocCpuId(m),
-                        GetCpuId(), 0, 0);
+    MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime,
+                        GetAllocCpuId(m), GetCpuId(), 0, 0);
     return newMIB;
   }
 
@@ -459,25 +455,22 @@ struct Allocator {
     allocator.ForEachChunk(
         [](uptr chunk, void *alloc) {
           u64 user_requested_size;
-  
+
           Allocator *A = reinterpret_cast<Allocator *>(alloc);
-  
-          MemprofChunk *m =
-              A->GetMemprofChunk(reinterpret_cast<void *>(chunk),
-                                 user_requested_size);
-  
+
+          MemprofChunk *m = A->GetMemprofChunk(reinterpret_cast<void *>(chunk),
+                                               user_requested_size);
+
           if (!m)
             return;
-  
-          const uptr user_beg =
-              reinterpret_cast<uptr>(m) + kChunkHeaderSize;
-  
-          auto newMIB =
-              CreateNewMIB(user_beg, m, user_requested_size);
-  
+
+          const uptr user_beg = reinterpret_cast<uptr>(m) + kChunkHeaderSize;
+
+          auto newMIB = CreateNewMIB(user_beg, m, user_requested_size);
+
           const uptr MIBId = A->GetNextMIBId();
           const u64 StackId = m->alloc_context_id;
-  
+
           InsertOrMerge(MIBId, StackId, newMIB, A->MIBMap);
         },
         this);
@@ -606,12 +599,12 @@ struct Allocator {
         atomic_exchange(&m->user_requested_size, 0, memory_order_acquire);
     if (memprof_inited && atomic_load_relaxed(&constructed) &&
         !atomic_load_relaxed(&destructing)) {
-          MemInfoBlock newMIB = this->CreateNewMIB(p, m, user_requested_size);
+      MemInfoBlock newMIB = this->CreateNewMIB(p, m, user_requested_size);
 
-          const uptr MIBId = GetNextMIBId();
-          const u64 StackId = m->alloc_context_id;
+      const uptr MIBId = GetNextMIBId();
+      const u64 StackId = m->alloc_context_id;
 
-          InsertOrMerge(MIBId, StackId, newMIB, MIBMap);
+      InsertOrMerge(MIBId, StackId, newMIB, MIBMap);
     }
 
     MemprofStats &thread_stats = GetCurrentThreadStats();
