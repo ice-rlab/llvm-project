@@ -368,12 +368,24 @@ DIBuilder::createTemplateAlias(DIType *Ty, StringRef Name, DIFile *File,
 }
 
 DIDerivedType *DIBuilder::createHeapAlloc(DIType *FromTy, DIFile *File,
-                                          unsigned LineNo, DISubprogram *SP) {
-  auto *HeapAllocNode = DIDerivedType::get(
-      VMContext, dwarf::DW_TAG_GOOGLE_heapalloc, "", File, LineNo, SP, FromTy,
-      0, 0, 0, std::nullopt, std::nullopt, DINode::FlagZero);
-  AllRetainTypes.emplace_back(HeapAllocNode);
-  return HeapAllocNode;
+  unsigned LineNo, DISubprogram *SP) {
+    auto *HeapAllocNode = DIDerivedType::get(
+      VMContext,
+      dwarf::DW_TAG_GOOGLE_heapalloc,
+      "",
+      File,
+      LineNo,
+      SP,
+      FromTy,
+      (uint64_t)0,        // SizeInBits
+      (uint32_t)0,        // AlignInBits
+      (uint64_t)0,        // OffsetInBits
+      std::nullopt,       // DWARFAddressSpace
+      std::nullopt,       // PtrAuthData / optional field
+      DINode::FlagZero);
+
+    AllRetainTypes.emplace_back(HeapAllocNode);
+    return HeapAllocNode;
 }
 
 DIDerivedType *DIBuilder::createFriend(DIType *Ty, DIType *FriendTy) {

@@ -11,6 +11,7 @@ namespace __memprof {
 
 struct LockedMemInfoBlock {
   __sanitizer::StaticSpinMutex mutex;
+  u64 stack_id;
   ::llvm::memprof::MemInfoBlock mib;
 };
 
@@ -19,8 +20,8 @@ typedef __sanitizer::AddrHashMap<LockedMemInfoBlock *, 200003> MIBMapTy;
 
 // Insert a new MemInfoBlock or merge with an existing block identified by the
 // stack id.
-void InsertOrMerge(const uptr Id, const ::llvm::memprof::MemInfoBlock &Block,
-                   MIBMapTy &Map);
+void InsertOrMerge(uptr MIBId, u64 StackId,
+  const ::llvm::memprof::MemInfoBlock &Block, MIBMapTy &Map);
 
 } // namespace __memprof
 

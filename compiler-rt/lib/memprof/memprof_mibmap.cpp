@@ -18,31 +18,28 @@
 namespace __memprof {
 using ::llvm::memprof::MemInfoBlock;
 
-void InsertOrMerge(const uptr Id, const MemInfoBlock &Block, MIBMapTy &Map) {
-  MIBMapTy::Handle h(&Map, static_cast<uptr>(Id), /*remove=*/false,
-                     /*create=*/true);
-  if (h.created()) {
-    LockedMemInfoBlock *lmib =
-        (LockedMemInfoBlock *)InternalAlloc(sizeof(LockedMemInfoBlock));
-    lmib->mutex.Init();
-    lmib->mib = Block;
-    *h = lmib;
-  } else {
-    LockedMemInfoBlock *lmib = *h;
-    SpinMutexLock lock(&lmib->mutex);
-    uintptr_t ShorterHistogram;
-    if (Block.AccessHistogramSize > lmib->mib.AccessHistogramSize)
-      ShorterHistogram = lmib->mib.AccessHistogram;
-    else
-      ShorterHistogram = Block.AccessHistogram;
+void InsertOrMerge(const uptr Id, const u64 StackId,
+  const MemInfoBlock &Block, MIBMapTy &Map) {
+CHECK_NE(Id, 0U);
+CHECK_NE(StackId, 0U);
 
-    lmib->mib.Merge(Block);
-    // The larger histogram is kept and the shorter histogram is discarded after
-    // adding the counters to the larger historam. Free only the shorter
-    // Histogram
-    if (Block.AccessHistogramSize > 0 || lmib->mib.AccessHistogramSize > 0)
-      InternalFree((void *)ShorterHistogram);
-  }
+MIBMapTy::Handle H(&Map, Id,
+    /*remove=*/false,
+    /*create=*/true);
+
+CHECK(H.created());
+
+LockedMemInfoBlock *LMIB =
+reinterpret_cast<LockedMemInfoBlock *>(
+InternalAlloc(sizeof(LockedMemInfoBlock)));
+
+CHECK(LMIB != nullptr);
+
+LMIB->mutex.Init();
+LMIB->stack_id = StackId;
+LMIB->mib = Block;
+
+*H = LMIB;
 }
 
 } // namespace __memprof
