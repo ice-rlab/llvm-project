@@ -111,6 +111,11 @@ static cl::opt<bool> ClUseCalls(
     cl::desc("Use callbacks instead of inline instrumentation sequences."),
     cl::Hidden, cl::init(false));
 
+static cl::opt<bool> ClNoInstrument(
+    "memprof-no-instrument",
+    cl::desc("Disable all MemProf  memory-access instrumentation."), cl::Hidden,
+    cl::init(false));
+
 static cl::opt<std::string>
     ClMemoryAccessCallbackPrefix("memprof-memory-access-callback-prefix",
                                  cl::desc("Prefix for memory access callbacks"),
@@ -301,6 +306,8 @@ PreservedAnalyses MemProfilerPass::run(Function &F,
                                        AnalysisManager<Function> &AM) {
   assert((!ClHistogram || ClMappingGranularity == DefaultMemGranularity) &&
          "Memprof with histogram only supports default mapping granularity");
+  if (ClNoInstrument)
+    return PreservedAnalyses::all();
   Module &M = *F.getParent();
   MemProfiler Profiler(M);
   if (Profiler.instrumentFunction(F))

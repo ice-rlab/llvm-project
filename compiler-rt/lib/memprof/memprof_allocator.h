@@ -20,7 +20,7 @@
 #include "sanitizer_common/sanitizer_allocator.h"
 #include "sanitizer_common/sanitizer_list.h"
 
-#if !defined(__x86_64__)
+#if !defined(__x86_64__) && !(defined(__riscv) && __riscv_xlen == 64)
 #error Unsupported platform
 #endif
 #if !SANITIZER_CAN_USE_ALLOCATOR64
@@ -47,7 +47,11 @@ struct MemprofMapUnmapCallback {
 };
 
 constexpr uptr kAllocatorSpace = ~(uptr)0;
-constexpr uptr kAllocatorSize = 0x40000000000ULL; // 4T.
+// constexpr uptr kAllocatorSize = 0x400000000ULL; // 16 GiB
+constexpr uptr kAllocatorSize = 0x1000000000ULL; // 64 GiB
+// constexpr uptr kAllocatorSpace = ~(uptr)0;
+// constexpr uptr kAllocatorSize = 0x40000000000ULL; // 4T.
+
 typedef DefaultSizeClassMap SizeClassMap;
 template <typename AddressSpaceViewTy>
 struct AP64 { // Allocator64 parameters. Deliberately using a short name.
