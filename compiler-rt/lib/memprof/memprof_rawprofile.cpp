@@ -23,12 +23,6 @@ namespace {
 
 // Keep this in sync with the MIB-ID encoding/decoding used by the reader.
 // The low 39 bits contain the StackDepot stack ID.
-static constexpr u64 StackIdBits = 39;
-static constexpr u64 StackIdMask = (1ULL << StackIdBits) - 1;
-
-static inline u64 GetStackIdFromMIBId(uptr MIBId) {
-  return static_cast<u64>(MIBId) & StackIdMask;
-}
 
 template <class T> char *WriteBytes(const T &Pod, char *Buffer) {
   *(T *)Buffer = Pod;
@@ -48,9 +42,7 @@ void RecordMIBEntry(const uptr MIBId, LockedMemInfoBlock *const &MIB,
 
   SpinMutexLock Lock(&MIB->mutex);
 
-  // The map is keyed by a unique MIB ID for each allocation.
-  // The StackDepot ID is encoded in the low bits of that MIB ID.
-  const u64 StackId = GetStackIdFromMIBId(MIBId);
+  const u64 StackId = MIB->stack_id;
   const StackTrace St = StackDepotGet(StackId);
 
   CHECK_NE(MIBId, 0U);
@@ -229,7 +221,7 @@ void SerializeMIBInfoToBuffer(MIBMapTy &MIBMap,
 
     // Verify that the serialized stack ID agrees with the stack ID encoded
     // in this per-allocation MIB ID.
-    CHECK_EQ(GetStackIdFromMIBId(MIBId), StackId);
+    CHECK_EQ(static_cast<u64>(LMIB->stack_id), StackId);
 
     // Each MIB record is still prefixed by its caller-context StackDepot ID.
     Ptr = WriteBytes(StackId, Ptr);
