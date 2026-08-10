@@ -469,7 +469,7 @@ struct Allocator {
           auto newMIB = CreateNewMIB(user_beg, m, user_requested_size);
 
           const uptr MIBId = A->GetNextMIBId();
-          const u64 StackId = m->alloc_context_id;
+          const u32 StackId = m->alloc_context_id;
 
           InsertOrMerge(MIBId, StackId, newMIB, A->MIBMap);
         },

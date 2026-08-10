@@ -51,13 +51,6 @@ template <class T = uint64_t> inline T alignedRead(const char *Ptr) {
   return *reinterpret_cast<const T *>(Ptr);
 }
 
-static constexpr uint64_t StackIdBits = 39;
-static constexpr uint64_t StackIdMask = (1ULL << StackIdBits) - 1;
-
-static uint64_t getStackIdFromMIBId(uint64_t MIBId) {
-  return MIBId & StackIdMask;
-}
-
 Error checkBuffer(const MemoryBuffer &Buffer) {
   if (!RawMemProfReader::hasFormat(Buffer))
     return make_error<InstrProfError>(instrprof_error::bad_magic);
@@ -212,8 +205,8 @@ bool mergeStackMap(const CallStackMap &From, CallStackMap &To) {
 Error report(Error E, const StringRef Context) {
   return joinErrors(createStringError(inconvertibleErrorCode(), Context),
                     std::move(E));
-                    
-                  }
+}
+
 bool isRuntimePath(const StringRef Path) {
   const StringRef Filename = llvm::sys::path::filename(Path);
   // This list should be updated in case new files with additional interceptors
@@ -227,7 +220,7 @@ bool isRuntimePath(const StringRef Path) {
 std::string getBuildIdString(const SegmentEntry &Entry) {
   // If the build id is unset print a helpful string instead of all zeros.
   if (Entry.BuildIdSize == 0)
-    return "<None>";
+    return "";
 
   std::string Str;
   raw_string_ostream OS(Str);
@@ -488,7 +481,14 @@ Error RawMemProfReader::mapRawProfileToRecords() {
   // Convert the raw profile callstack data into memprof records. While doing so
   // keep track of related contexts so that we can fill these in later.
   for (const auto &[MIBId, MIB] : CallstackProfileData) {
-    const uint64_t StackId = getStackIdFromMIBId(MIBId);
+    auto StackIdIt = MIBStackIds.find(MIBId);
+    if (StackIdIt == MIBStackIds.end())
+      return make_error<InstrProfError>(
+          instrprof_error::malformed,
+          "memprof MIB record does not have an associated stack id: " +
+              Twine(MIBId));
+
+    const uint64_t StackId = StackIdIt->second;
 
     auto It = StackMap.find(StackId);
     if (It == StackMap.end())
@@ -625,19 +625,23 @@ Error RawMemProfReader::symbolizeAndFilterStackFrames(
   for (const uint64_t StackId : EntriesToErase) {
     StackMap.erase(StackId);
 
-    for (auto It = CallstackProfileData.begin();
-         It != CallstackProfileData.end();) {
-      const uint64_t MIBStackId = getStackIdFromMIBId(It->first);
+    llvm::SmallVector<uint64_t> MIBIdsToErase;
+    for (const auto &[MIBId, MIB] : CallstackProfileData) {
+      auto StackIdIt = MIBStackIds.find(MIBId);
+      if (StackIdIt != MIBStackIds.end() && StackIdIt->second == StackId)
+        MIBIdsToErase.push_back(MIBId);
+    }
 
-      if (MIBStackId != StackId) {
-        ++It;
-        continue;
+    for (const uint64_t MIBId : MIBIdsToErase) {
+      auto It = CallstackProfileData.find(MIBId);
+      if (It != CallstackProfileData.end()) {
+        if (It->second.AccessHistogramSize > 0)
+          free(reinterpret_cast<void *>(It->second.AccessHistogram));
+
+        CallstackProfileData.erase(It);
       }
 
-      if (It->second.AccessHistogramSize > 0)
-        free(reinterpret_cast<void *>(It->second.AccessHistogram));
-
-      It = CallstackProfileData.erase(It);
+      MIBStackIds.erase(MIBId);
     }
   }
 
@@ -746,21 +750,20 @@ Error RawMemProfReader::readRawProfile(
     // upper bits so that every MemInfoBlock remains a separate entry while
     // still resolving to the original stack ID through getStackIdFromMIBId().
 
-    for (const auto &[Id, MIB] : readMemInfoBlocks(Next + Header->MIBOffset)) {
-      uint64_t UniqueId = Id;
+    for (const auto &[StackId, MIB] :
+         readMemInfoBlocks(Next + Header->MIBOffset)) {
+      uint64_t MIBId = static_cast<uint64_t>(CallstackProfileData.size()) + 1;
 
-      while (CallstackProfileData.count(UniqueId)) {
-        constexpr uint64_t MIBInstanceIncrement = 1ULL << StackIdBits;
+      while (CallstackProfileData.count(MIBId))
+        ++MIBId;
 
-        if (UniqueId > UINT64_MAX - MIBInstanceIncrement)
-          return make_error<InstrProfError>(
-              instrprof_error::malformed,
-              "unable to assign a unique MemInfoBlock ID");
+      errs() << "[MemProf] Raw MIB:"
+             << " id=" << MIBId << " id_hex=" << format_hex(MIBId, 18)
+             << " stack_id=" << StackId
+             << " stack_id_hex=" << format_hex(StackId, 18) << "\n";
 
-        UniqueId += MIBInstanceIncrement;
-      }
-
-      CallstackProfileData.try_emplace(UniqueId, MIB);
+      CallstackProfileData.try_emplace(MIBId, MIB);
+      MIBStackIds[MIBId] = StackId;
     }
 
     // Read in the callstack for each ids. For multiple raw profiles in the same
