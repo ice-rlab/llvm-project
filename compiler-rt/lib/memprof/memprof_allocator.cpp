@@ -145,6 +145,73 @@ static inline u64 GetTimestamp(void) {
 #endif
 }
 
+
+#if defined(__riscv)
+
+#define CSR_SMARALB 0x5d3
+#define CSR_SMARAUB 0x5d4
+
+static inline uptr ReadSMARALB() {
+  uptr Value;
+
+  asm volatile(
+      "csrr %0, 0x5d3"
+      : "=r"(Value));
+
+  return Value;
+}
+
+static inline uptr ReadSMARAUB() {
+  uptr Value;
+
+  asm volatile(
+      "csrr %0, 0x5d4"
+      : "=r"(Value));
+
+  return Value;
+}
+
+static inline void WriteSMARALB(uptr Value) {
+  asm volatile(
+      "csrw 0x5d3, %0"
+      :
+      : "r"(Value)
+      : "memory");
+}
+
+static inline void WriteSMARAUB(uptr Value) {
+  asm volatile(
+      "csrw 0x5d4, %0"
+      :
+      : "r"(Value)
+      : "memory");
+}
+
+static inline void UpdateMARHeapBounds(
+    uptr AllocationBegin,
+    uptr AllocationEnd) {
+
+  const uptr CurrentLower =
+      ReadSMARALB();
+
+  const uptr CurrentUpper =
+      ReadSMARAUB();
+
+  if (CurrentLower == 0 ||
+      AllocationBegin < CurrentLower) {
+    WriteSMARALB(
+        AllocationBegin);
+  }
+
+  if (CurrentUpper == 0 ||
+      AllocationEnd > CurrentUpper) {
+    WriteSMARAUB(
+        AllocationEnd);
+  }
+}
+
+#endif
+
 static MemprofAllocator &get_allocator();
 
 // The memory chunk allocated from the underlying allocator looks like this:
@@ -404,6 +471,8 @@ struct Allocator {
     }
     MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime,
                         GetAllocCpuId(m), GetCpuId(), Histogram, HistogramSize);
+                        newMIB.AllocAddress = static_cast<uint64_t>(p);
+    newMIB.AllocAddress = static_cast<uint64_t>(p);
     return newMIB;
   }
 
@@ -413,6 +482,7 @@ struct Allocator {
     u64 curtime = GetTimestamp();
     MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime,
                         GetAllocCpuId(m), GetCpuId(), 0, 0);
+    newMIB.AllocAddress = static_cast<uint64_t>(p);
     return newMIB;
   }
 
@@ -538,6 +608,11 @@ struct Allocator {
       user_beg = RoundUpTo(user_beg, alignment);
     uptr user_end = user_beg + size;
     CHECK_LE(user_end, alloc_end);
+    
+    #if defined(__riscv)
+    UpdateMARHeapBounds(user_beg, user_end);
+    #endif
+    
     uptr chunk_beg = user_beg - kChunkHeaderSize;
     MemprofChunk *m = reinterpret_cast<MemprofChunk *>(chunk_beg);
     SetMemAlign(m, alloc_beg != chunk_beg);
@@ -555,8 +630,8 @@ struct Allocator {
 
     uptr size_rounded_down_to_granularity =
         RoundDownTo(size, SHADOW_GRANULARITY);
-    if (size_rounded_down_to_granularity)
-      ClearShadow(user_beg, size_rounded_down_to_granularity);
+    // if (size_rounded_down_to_granularity)
+    //   ClearShadow(user_beg, size_rounded_down_to_granularity);
 
     MemprofStats &thread_stats = GetCurrentThreadStats();
     thread_stats.mallocs++;
