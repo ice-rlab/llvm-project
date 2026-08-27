@@ -9197,3 +9197,13 @@ Declares that a function potentially allocates heap memory, and prevents any pot
 of ``nonallocating`` by the compiler.
   }];
 }
+
+def HeapAllocDocs : Documentation {
+  let Category = DocCatFunction;
+  let Content = [{
+The ``heapalloc`` attribute marks a function as returning newly allocated
+storage. When debug information is enabled, calls to the function may receive
+``heapallocsite`` metadata. If the call is immediately cast to a pointer type,
+the cast pointee type is recorded as the allocated type.
+  }];
+}

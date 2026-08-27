@@ -13033,6 +13033,10 @@ def err_acc_multiple_references
     : Error<"variable referenced in '%0' clause of OpenACC 'declare' directive "
             "was already referenced">;
 
+def warn_heapalloc_nonpointer : Warning<
+  "ignoring %0 attribute because function return type %1 is not a pointer type">,
+  InGroup<IgnoredAttributes>;
+
 // AMDGCN builtins diagnostics
 def err_amdgcn_global_load_lds_size_invalid_value : Error<"invalid size value">;
 def note_amdgcn_global_load_lds_size_valid_value : Note<"size must be %select{1, 2, or 4|1, 2, 4, 12 or 16}0">;

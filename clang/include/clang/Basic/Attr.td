@@ -509,6 +509,8 @@ class TargetSpecificSpelling<TargetSpec target, list<Spelling> spellings> {
   list<Spelling> Spellings = spellings;
 }
 
+
+
 // Attribute subject match rules that are used for #pragma clang attribute.
 //
 // A instance of AttrSubjectMatcherRule represents an individual match rule.
@@ -5025,4 +5027,14 @@ def Atomic : StmtAttr {
   let Subjects = SubjectList<[CompoundStmt], ErrorDiag, "compound statements">;
   let Documentation = [AtomicDocs];
   let StrictEnumParameters = 1;
+}
+
+def HeapAlloc : InheritableAttr {
+  let Spellings = [
+    Clang<"heapalloc">,
+    RegularKeyword<"__heapalloc">
+  ];
+  let Subjects = SubjectList<[Function]>;
+  let Documentation = [HeapAllocDocs];
+  let PragmaAttributeSupport = 1;
 }
