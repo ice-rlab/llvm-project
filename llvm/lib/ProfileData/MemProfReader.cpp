@@ -102,6 +102,7 @@ llvm::SmallVector<SegmentEntry> readSegmentEntries(const char *Ptr) {
   const uint64_t NumItemsToRead =
       endian::readNext<uint64_t, llvm::endianness::little>(Ptr);
   llvm::SmallVector<SegmentEntry> Items;
+  Items.reserve(NumItemsToRead);
   for (uint64_t I = 0; I < NumItemsToRead; I++) {
     Items.push_back(*reinterpret_cast<const SegmentEntry *>(
         Ptr + I * sizeof(SegmentEntry)));
@@ -117,6 +118,7 @@ readMemInfoBlocksV3(const char *Ptr) {
       endian::readNext<uint64_t, llvm::endianness::little, unaligned>(Ptr);
 
   llvm::SmallVector<std::pair<uint64_t, MemInfoBlock>> Items;
+  Items.reserve(NumItemsToRead);
   for (uint64_t I = 0; I < NumItemsToRead; I++) {
     const uint64_t Id =
         endian::readNext<uint64_t, llvm::endianness::little, unaligned>(Ptr);
@@ -147,6 +149,7 @@ readMemInfoBlocksV4(const char *Ptr) {
       endian::readNext<uint64_t, llvm::endianness::little, unaligned>(Ptr);
 
   llvm::SmallVector<std::pair<uint64_t, MemInfoBlock>> Items;
+  Items.reserve(NumItemsToRead);
   for (uint64_t I = 0; I < NumItemsToRead; I++) {
     const uint64_t Id =
         endian::readNext<uint64_t, llvm::endianness::little, unaligned>(Ptr);
@@ -171,18 +174,50 @@ readMemInfoBlocksV4(const char *Ptr) {
   return Items;
 }
 
-CallStackMap readStackInfo(const char *Ptr) {
+constexpr bool VerifyDuplicateStacks = false;
+
+bool readStackInfoInto(const char *Ptr, CallStackMap &Items,
+                       uint64_t &NumStackEntries, uint64_t &NumNewStacks,
+                       uint64_t &NumDuplicateStacks, uint64_t &NumNewPCs,
+                       uint64_t &NumSkippedPCs) {
   using namespace support;
 
   const uint64_t NumItemsToRead =
       endian::readNext<uint64_t, llvm::endianness::little>(Ptr);
-  CallStackMap Items;
+  Items.reserve(Items.size() + NumItemsToRead);
 
   for (uint64_t I = 0; I < NumItemsToRead; I++) {
+    ++NumStackEntries;
+
     const uint64_t StackId =
         endian::readNext<uint64_t, llvm::endianness::little>(Ptr);
     const uint64_t NumPCs =
         endian::readNext<uint64_t, llvm::endianness::little>(Ptr);
+
+    auto It = Items.find(StackId);
+    if (It != Items.end()) {
+      ++NumDuplicateStacks;
+
+      if (!VerifyDuplicateStacks) {
+        NumSkippedPCs += NumPCs;
+        Ptr += NumPCs * sizeof(uint64_t);
+        continue;
+      }
+
+      if (It->second.size() != NumPCs)
+        return true;
+
+      for (uint64_t J = 0; J < NumPCs; J++) {
+        const uint64_t PC =
+            endian::readNext<uint64_t, llvm::endianness::little>(Ptr);
+        if (PC != It->second[J])
+          return true;
+      }
+      continue;
+    }
+
+    ++NumNewStacks;
+    NumNewPCs += NumPCs;
 
     SmallVector<uint64_t> CallStack;
     CallStack.reserve(NumPCs);
@@ -191,20 +226,7 @@ CallStackMap readStackInfo(const char *Ptr) {
           endian::readNext<uint64_t, llvm::endianness::little>(Ptr));
     }
 
-    Items[StackId] = CallStack;
-  }
-  return Items;
-}
-
-// Merges the contents of stack information in \p From to \p To. Returns true if
-// any stack ids observed previously map to a different set of program counter
-// addresses.
-bool mergeStackMap(const CallStackMap &From, CallStackMap &To) {
-  for (const auto &[Id, Stack] : From) {
-    auto [It, Inserted] = To.try_emplace(Id, Stack);
-    // Check that the PCs are the same (in order).
-    if (!Inserted && Stack != It->second)
-      return true;
+    Items.try_emplace(StackId, std::move(CallStack));
   }
   return false;
 }
@@ -422,7 +444,6 @@ Error RawMemProfReader::initialize(std::unique_ptr<MemoryBuffer> DataBuffer) {
   //   for (uint64_t PC : Stack)
   //     errs() << "    " << format_hex(PC, 18) << '\n';
   // }
-
   if (Error E = setupForSymbolization())
     return E;
 
@@ -442,7 +463,7 @@ Error RawMemProfReader::initialize(std::unique_ptr<MemoryBuffer> DataBuffer) {
   // profile into records afterwards.
   if (Error E = symbolizeAndFilterStackFrames(std::move(Symbolizer)))
     return E;
-
+    // llvm::outs() << "map Raw profile to records" << "\n";
   return mapRawProfileToRecords();
 }
 
@@ -691,8 +712,19 @@ RawMemProfReader::readMemInfoBlocks(const char *Ptr) {
 Error RawMemProfReader::readRawProfile(
     std::unique_ptr<MemoryBuffer> DataBuffer) {
   const char *Next = DataBuffer->getBufferStart();
+  llvm::DenseMap<uint64_t, uint64_t> NextUniqueMIBId;
+
+  uint64_t NumRawDumps = 0;
+  uint64_t NumMIBEntries = 0;
+  uint64_t NumMIBIdCollisions = 0;
+  uint64_t NumStackEntries = 0;
+  uint64_t NumNewStacks = 0;
+  uint64_t NumDuplicateStacks = 0;
+  uint64_t NumNewPCs = 0;
+  uint64_t NumSkippedPCs = 0;
 
   while (Next < DataBuffer->getBufferEnd()) {
+    ++NumRawDumps;
     const auto *Header = reinterpret_cast<const memprof::Header *>(Next);
 
     // Set Reader version to memprof raw version of profile. Checking if version
@@ -747,10 +779,14 @@ Error RawMemProfReader::readRawProfile(
     // still resolving to the original stack ID through getStackIdFromMIBId().
 
     for (const auto &[Id, MIB] : readMemInfoBlocks(Next + Header->MIBOffset)) {
-      uint64_t UniqueId = Id;
+      ++NumMIBEntries;
+
+      constexpr uint64_t MIBInstanceIncrement = 1ULL << StackIdBits;
+      auto NextIt = NextUniqueMIBId.try_emplace(Id, Id).first;
+      uint64_t UniqueId = NextIt->second;
 
       while (CallstackProfileData.count(UniqueId)) {
-        constexpr uint64_t MIBInstanceIncrement = 1ULL << StackIdBits;
+        ++NumMIBIdCollisions;
 
         if (UniqueId > UINT64_MAX - MIBInstanceIncrement)
           return make_error<InstrProfError>(
@@ -761,22 +797,33 @@ Error RawMemProfReader::readRawProfile(
       }
 
       CallstackProfileData.try_emplace(UniqueId, MIB);
+
+      if (UniqueId <= UINT64_MAX - MIBInstanceIncrement)
+        NextIt->second = UniqueId + MIBInstanceIncrement;
+      else
+        NextIt->second = UniqueId;
     }
 
     // Read in the callstack for each ids. For multiple raw profiles in the same
     // file, we expect that the callstack is the same for a unique id.
-    const CallStackMap CSM = readStackInfo(Next + Header->StackOffset);
-    if (StackMap.empty()) {
-      StackMap = CSM;
-    } else {
-      if (mergeStackMap(CSM, StackMap))
-        return make_error<InstrProfError>(
-            instrprof_error::malformed,
-            "memprof raw profile got different call stack for same id");
-    }
+    if (readStackInfoInto(Next + Header->StackOffset, StackMap, NumStackEntries,
+                          NumNewStacks, NumDuplicateStacks, NumNewPCs,
+                          NumSkippedPCs))
+      return make_error<InstrProfError>(
+          instrprof_error::malformed,
+          "memprof raw profile got different call stack for same id");
 
     Next += Header->TotalSize;
   }
+
+  // llvm::outs() << "Raw profile dumps:       " << NumRawDumps << "\n";
+  // llvm::outs() << "Raw MIB entries:         " << NumMIBEntries << "\n";
+  // llvm::outs() << "MIB ID collisions:       " << NumMIBIdCollisions << "\n";
+  // llvm::outs() << "Raw stack entries:       " << NumStackEntries << "\n";
+  // llvm::outs() << "Unique stacks:           " << NumNewStacks << "\n";
+  // llvm::outs() << "Duplicate stack IDs:     " << NumDuplicateStacks << "\n";
+  // llvm::outs() << "Unique-stack PCs:        " << NumNewPCs << "\n";
+  // llvm::outs() << "Skipped duplicate PCs:   " << NumSkippedPCs << "\n";
 
   return Error::success();
 }
