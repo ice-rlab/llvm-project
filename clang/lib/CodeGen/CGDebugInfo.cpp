@@ -2649,31 +2649,30 @@ llvm::DIType *CGDebugInfo::getOrCreateStandaloneType(QualType D,
   return T;
 }
 
-void CGDebugInfo::addHeapAllocSiteMetadata(llvm::CallBase *CI,
-                                           QualType AllocatedTy,
-                                           SourceLocation Loc) {
-  if (CGM.getCodeGenOpts().getDebugInfo() <=
-      llvm::codegenoptions::DebugLineTablesOnly)
+void CGDebugInfo::addHeapAllocSiteMetadata(
+  llvm::CallBase *CI, QualType AllocatedTy, SourceLocation Loc) {
+if (CGM.getCodeGenOpts().getDebugInfo() <=
+    llvm::codegenoptions::DebugLineTablesOnly)
+  return;
+
+llvm::MDNode *Node = nullptr;
+
+if (AllocatedTy->isVoidType()) {
+  Node = llvm::MDNode::get(CGM.getLLVMContext(), {});
+} else {
+  llvm::Function *F = CI->getFunction();
+  if (!F || !F->getSubprogram())
     return;
-  llvm::MDNode *node;
-  if (AllocatedTy->isVoidType())
-    node = llvm::MDNode::get(CGM.getLLVMContext(), {});
-  else {
-    llvm::DIType *Ty = getOrCreateType(AllocatedTy, getOrCreateFile(Loc));
-    auto *F = CI->getFunction();
-    if (F) {
-      auto *SP = F->getSubprogram();
-      if (SP) {
-        node = DBuilder.createHeapAlloc(Ty, getOrCreateFile(Loc),
-                                        getLineNumber(Loc), SP);
-        CI->setMetadata("heapallocsite", node);
-      } else
-        llvm::errs() << "Could not find SP for " << CI->getFunction()->getName()
-                     << "\n";
-    } else
-      llvm::errs() << "Could not find SP for " << CI->getFunction()->getName()
-                   << "\n";
-  }
+
+  llvm::DIType *Ty =
+      getOrCreateType(AllocatedTy, getOrCreateFile(Loc));
+
+  Node = DBuilder.createHeapAlloc(
+      Ty, getOrCreateFile(Loc), getLineNumber(Loc),
+      F->getSubprogram());
+}
+
+CI->setMetadata("heapallocsite", Node);
 }
 
 void CGDebugInfo::completeType(const EnumDecl *ED) {
