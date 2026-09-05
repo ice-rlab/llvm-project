@@ -48,9 +48,9 @@ struct MemprofMapUnmapCallback {
 
 constexpr uptr kAllocatorSpace = ~(uptr)0;
 // constexpr uptr kAllocatorSize = 0x400000000ULL; // 16 GiB
-constexpr uptr kAllocatorSize = 0x1000000000ULL; // 64 GiB
+// constexpr uptr kAllocatorSize = 0x1000000000ULL; // 64 GiB
 // constexpr uptr kAllocatorSpace = ~(uptr)0;
-// constexpr uptr kAllocatorSize = 0x40000000000ULL; // 4T.
+constexpr uptr kAllocatorSize = 0x40000000000ULL; // 4T.
 
 typedef DefaultSizeClassMap SizeClassMap;
 template <typename AddressSpaceViewTy>

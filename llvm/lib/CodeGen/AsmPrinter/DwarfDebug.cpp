@@ -1414,21 +1414,24 @@ void DwarfDebug::endModule() {
     const auto *CUNode = cast<DICompileUnit>(P.first);
     DwarfCompileUnit *CU = &*P.second;
 
-    // Emit imported entities.
-    for (auto *IE : CUNode->getImportedEntities()) {
-      assert(!isa_and_nonnull<DILocalScope>(IE->getScope()) &&
-             "Unexpected function-local entity in 'imports' CU field.");
-      CU->getOrCreateImportedEntityDIE(IE);
-    }
-    for (const auto *D : CU->getDeferredLocalDecls()) {
-      if (auto *IE = dyn_cast<DIImportedEntity>(D))
-        CU->getOrCreateImportedEntityDIE(IE);
-      else
-        llvm_unreachable("Unexpected local retained node!");
-    }
+  // Emit imported entities.
+  for (auto *IE : CUNode->getImportedEntities()) {
+    assert(!isa_and_nonnull<DILocalScope>(IE->getScope()) &&
+          "Unexpected function-local entity in 'imports' CU field.");
+    CU->getOrCreateImportedEntityDIE(IE);
+  }
 
-    // Emit base types.
-    CU->createBaseTypeDIEs();
+  for (const auto *D : CU->getDeferredLocalDecls()) {
+    if (auto *IE = dyn_cast<DIImportedEntity>(D))
+      CU->getOrCreateImportedEntityDIE(IE);
+    else if (auto *Ty = dyn_cast<DIType>(D))
+      CU->getOrCreateTypeDIE(Ty);
+    else
+      llvm_unreachable("Unexpected local retained node!");
+  }
+
+  // Emit base types.
+  CU->createBaseTypeDIEs();
   }
 
   // If we aren't actually generating debug info (check beginModule -
@@ -1513,18 +1516,15 @@ void DwarfDebug::ensureAbstractEntityIsCreatedIfScoped(DwarfCompileUnit &CU,
 }
 
 static const DILocalScope *getRetainedNodeScope(const MDNode *N) {
-  const DIScope *S;
-  if (const auto *LV = dyn_cast<DILocalVariable>(N))
-    S = LV->getScope();
-  else if (const auto *L = dyn_cast<DILabel>(N))
-    S = L->getScope();
-  else if (const auto *IE = dyn_cast<DIImportedEntity>(N))
-    S = IE->getScope();
-  else
-    llvm_unreachable("Unexpected retained node!");
-
-  // Ensure the scope is not a DILexicalBlockFile.
-  return cast<DILocalScope>(S)->getNonLexicalBlockFileScope();
+  if (auto *V = dyn_cast<DILocalVariable>(N))
+    return V->getScope();
+  if (auto *L = dyn_cast<DILabel>(N))
+    return L->getScope();
+  if (auto *IE = dyn_cast<DIImportedEntity>(N))
+    return cast<DILocalScope>(IE->getScope());
+  if (auto *Ty = dyn_cast<DIType>(N))
+    return cast<DILocalScope>(Ty->getScope());
+  llvm_unreachable("Unexpected retained node");
 }
 
 // Collect variable information from side table maintained by MF.

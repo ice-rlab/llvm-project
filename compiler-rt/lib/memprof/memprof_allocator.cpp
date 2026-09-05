@@ -145,69 +145,64 @@ static inline u64 GetTimestamp(void) {
 #endif
 }
 
-
 #if defined(__riscv)
 
-#define CSR_SMARALB 0x5d3
-#define CSR_SMARAUB 0x5d4
+#define CSR_UMARALB 0x8d3
+#define CSR_UMARAUB 0x8d4
 
-static inline uptr ReadSMARALB() {
+static inline uptr ReadUMARALB() {
   uptr Value;
 
   asm volatile(
-      "csrr %0, 0x5d3"
-      : "=r"(Value));
+      "csrr %0, %1"
+      : "=r"(Value)
+      : "i"(CSR_UMARALB)
+      : "memory");
 
   return Value;
 }
 
-static inline uptr ReadSMARAUB() {
+static inline uptr ReadUMARAUB() {
   uptr Value;
 
   asm volatile(
-      "csrr %0, 0x5d4"
-      : "=r"(Value));
+      "csrr %0, %1"
+      : "=r"(Value)
+      : "i"(CSR_UMARAUB)
+      : "memory");
 
   return Value;
 }
 
-static inline void WriteSMARALB(uptr Value) {
+static inline void WriteUMARALB(uptr Value) {
   asm volatile(
-      "csrw 0x5d3, %0"
+      "csrw %0, %1"
       :
-      : "r"(Value)
+      : "i"(CSR_UMARALB), "r"(Value)
       : "memory");
 }
 
-static inline void WriteSMARAUB(uptr Value) {
+static inline void WriteUMARAUB(uptr Value) {
   asm volatile(
-      "csrw 0x5d4, %0"
+      "csrw %0, %1"
       :
-      : "r"(Value)
+      : "i"(CSR_UMARAUB), "r"(Value)
       : "memory");
 }
 
 static inline void UpdateMARHeapBounds(
     uptr AllocationBegin,
     uptr AllocationEnd) {
+  const uptr CurrentLower = ReadUMARALB();
+  const uptr CurrentUpper = ReadUMARAUB();
 
-  const uptr CurrentLower =
-      ReadSMARALB();
+  if (CurrentLower == 0 || AllocationBegin < CurrentLower)
+    WriteUMARALB(AllocationBegin);
 
-  const uptr CurrentUpper =
-      ReadSMARAUB();
+  if (CurrentUpper == 0 || AllocationEnd > CurrentUpper)
+    WriteUMARAUB(AllocationEnd);
 
-  if (CurrentLower == 0 ||
-      AllocationBegin < CurrentLower) {
-    WriteSMARALB(
-        AllocationBegin);
-  }
-
-  if (CurrentUpper == 0 ||
-      AllocationEnd > CurrentUpper) {
-    WriteSMARAUB(
-        AllocationEnd);
-  }
+  asm volatile("fence rw, rw" ::: "memory");
 }
 
 #endif
@@ -471,7 +466,7 @@ struct Allocator {
     }
     MemInfoBlock newMIB(user_size, c, m->timestamp_cycles, curtime,
                         GetAllocCpuId(m), GetCpuId(), Histogram, HistogramSize);
-                        newMIB.AllocAddress = static_cast<uint64_t>(p);
+    newMIB.AllocAddress = static_cast<uint64_t>(p);
     newMIB.AllocAddress = static_cast<uint64_t>(p);
     return newMIB;
   }
@@ -491,8 +486,8 @@ struct Allocator {
       DumpProcessMap();
 
     allocator.ForceLock();
-
     InsertLiveBlocks();
+
     if (flags()->print_text) {
       if (!flags()->print_terse)
         Printf("Recorded MIBs (incl. live on exit):\n");
@@ -500,16 +495,25 @@ struct Allocator {
                      reinterpret_cast<void *>(flags()->print_terse));
       StackDepotPrintAll();
     } else {
-      // Serialize the contents to a raw profile. Format documented in
-      // memprof_rawprofile.h.
       char *Buffer = nullptr;
 
       __sanitizer::ListOfModules List;
       List.init();
       ArrayRef<LoadedModule> Modules(List.begin(), List.end());
-      u64 BytesSerialized = SerializeToRawProfile(MIBMap, Modules, Buffer);
+
+      const u64 BytesSerialized =
+          SerializeToRawProfile(MIBMap, Modules, Buffer);
       CHECK(Buffer && BytesSerialized && "could not serialize to buffer");
-      report_file.Write(Buffer, BytesSerialized);
+
+      constexpr u64 kMaxWriteSize = 1ULL << 30;
+      u64 Offset = 0;
+      while (Offset < BytesSerialized) {
+        const u64 Remaining = BytesSerialized - Offset;
+        const u64 WriteSize =
+            Remaining < kMaxWriteSize ? Remaining : kMaxWriteSize;
+        report_file.Write(Buffer + Offset, static_cast<uptr>(WriteSize));
+        Offset += WriteSize;
+      }
     }
 
     allocator.ForceUnlock();
@@ -608,11 +612,11 @@ struct Allocator {
       user_beg = RoundUpTo(user_beg, alignment);
     uptr user_end = user_beg + size;
     CHECK_LE(user_end, alloc_end);
-    
-    #if defined(__riscv)
+
+#if defined(__riscv)
     UpdateMARHeapBounds(user_beg, user_end);
-    #endif
-    
+#endif
+
     uptr chunk_beg = user_beg - kChunkHeaderSize;
     MemprofChunk *m = reinterpret_cast<MemprofChunk *>(chunk_beg);
     SetMemAlign(m, alloc_beg != chunk_beg);

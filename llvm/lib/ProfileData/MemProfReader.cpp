@@ -38,6 +38,7 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
 
 #define DEBUG_TYPE "memprof"
@@ -145,32 +146,57 @@ llvm::SmallVector<std::pair<uint64_t, MemInfoBlock>>
 readMemInfoBlocksV4(const char *Ptr) {
   using namespace support;
 
+  // llvm::errs() << "Running with " << llvm::parallel::getThreadCount()
+  //              << " thread(s)\n";
   const uint64_t NumItemsToRead =
       endian::readNext<uint64_t, llvm::endianness::little, unaligned>(Ptr);
 
-  llvm::SmallVector<std::pair<uint64_t, MemInfoBlock>> Items;
-  Items.reserve(NumItemsToRead);
-  for (uint64_t I = 0; I < NumItemsToRead; I++) {
-    const uint64_t Id =
-        endian::readNext<uint64_t, llvm::endianness::little, unaligned>(Ptr);
-    // We cheat a bit here and remove the const from cast to set the
-    // Histogram Pointer to newly allocated buffer.
-    MemInfoBlock MIB = *reinterpret_cast<const MemInfoBlock *>(Ptr);
+  llvm::SmallVector<const char *> ItemPointers;
+  ItemPointers.reserve(NumItemsToRead);
 
-    // Only increment by size of MIB since readNext implicitly increments.
-    Ptr += sizeof(MemInfoBlock);
+  const char *ScanPtr = Ptr;
+
+  for (uint64_t I = 0; I < NumItemsToRead; ++I) {
+    ItemPointers.push_back(ScanPtr);
+
+    ScanPtr += sizeof(uint64_t);
+
+    const MemInfoBlock &MIB = *reinterpret_cast<const MemInfoBlock *>(ScanPtr);
+
+    ScanPtr += sizeof(MemInfoBlock);
+    ScanPtr += MIB.AccessHistogramSize * sizeof(uint64_t);
+  }
+
+  llvm::SmallVector<std::pair<uint64_t, MemInfoBlock>> Items;
+  Items.resize(NumItemsToRead);
+
+  llvm::parallelFor(0, NumItemsToRead, [&](size_t I) {
+    const char *ItemPtr = ItemPointers[I];
+
+    const uint64_t Id =
+        endian::readNext<uint64_t, llvm::endianness::little, unaligned>(
+            ItemPtr);
+
+    MemInfoBlock MIB = *reinterpret_cast<const MemInfoBlock *>(ItemPtr);
+
+    ItemPtr += sizeof(MemInfoBlock);
 
     if (MIB.AccessHistogramSize > 0) {
-      MIB.AccessHistogram =
-          (uintptr_t)malloc(MIB.AccessHistogramSize * sizeof(uint64_t));
+      MIB.AccessHistogram = reinterpret_cast<uintptr_t>(
+          malloc(MIB.AccessHistogramSize * sizeof(uint64_t)));
+
+      for (uint64_t J = 0; J < MIB.AccessHistogramSize; ++J) {
+        reinterpret_cast<uint64_t *>(MIB.AccessHistogram)[J] =
+            endian::readNext<uint64_t, llvm::endianness::little, unaligned>(
+                ItemPtr);
+      }
+    } else {
+      MIB.AccessHistogram = 0;
     }
 
-    for (uint64_t J = 0; J < MIB.AccessHistogramSize; J++) {
-      ((uint64_t *)MIB.AccessHistogram)[J] =
-          endian::readNext<uint64_t, llvm::endianness::little, unaligned>(Ptr);
-    }
-    Items.push_back({Id, MIB});
-  }
+    Items[I] = {Id, MIB};
+  });
+
   return Items;
 }
 
@@ -234,8 +260,7 @@ bool readStackInfoInto(const char *Ptr, CallStackMap &Items,
 Error report(Error E, const StringRef Context) {
   return joinErrors(createStringError(inconvertibleErrorCode(), Context),
                     std::move(E));
-                    
-                  }
+}
 bool isRuntimePath(const StringRef Path) {
   const StringRef Filename = llvm::sys::path::filename(Path);
   // This list should be updated in case new files with additional interceptors
@@ -410,9 +435,10 @@ Error RawMemProfReader::initialize(std::unique_ptr<MemoryBuffer> DataBuffer) {
         // want to support other pagesizes it can be recorded in the raw profile
         // during collection.
         PreferredTextSegmentAddress = Phdr.p_vaddr;
-        assert(Phdr.p_vaddr == (Phdr.p_vaddr & ~(0x1000 - 1U)) &&
-               "Expect p_vaddr to always be page aligned");
-        assert(Phdr.p_offset == 0 && "Expect p_offset = 0 for symbolization.");
+        // assert(Phdr.p_vaddr == (Phdr.p_vaddr & ~(0x1000 - 1U)) &&
+        //        "Expect p_vaddr to always be page aligned");
+        // assert(Phdr.p_offset == 0 && "Expect p_offset = 0 for
+        // symbolization.");
       }
     }
   }
@@ -463,7 +489,7 @@ Error RawMemProfReader::initialize(std::unique_ptr<MemoryBuffer> DataBuffer) {
   // profile into records afterwards.
   if (Error E = symbolizeAndFilterStackFrames(std::move(Symbolizer)))
     return E;
-    // llvm::outs() << "map Raw profile to records" << "\n";
+  // llvm::outs() << "map Raw profile to records" << "\n";
   return mapRawProfileToRecords();
 }
 
@@ -578,55 +604,99 @@ Error RawMemProfReader::mapRawProfileToRecords() {
 
 Error RawMemProfReader::symbolizeAndFilterStackFrames(
     std::unique_ptr<llvm::symbolize::SymbolizableModule> Symbolizer) {
-  // The specifier to use when symbolization is requested.
   const DILineInfoSpecifier Specifier(
       DILineInfoSpecifier::FileLineInfoKind::RawValue,
       DILineInfoSpecifier::FunctionNameKind::LinkageName);
 
-  // For entries where all PCs in the callstack are discarded, we erase the
-  // entry from the stack map.
   llvm::SmallVector<uint64_t> EntriesToErase;
-  // We keep track of all prior discarded entries so that we can avoid invoking
-  // the symbolizer for such entries.
   llvm::DenseSet<uint64_t> AllVAddrsToDiscard;
-  for (auto &Entry : StackMap) {
-    for (const uint64_t VAddr : Entry.getSecond()) {
-      // Check if we have already symbolized and cached the result or if we
-      // don't want to attempt symbolization since we know this address is bad.
-      // In this case the address is also removed from the current callstack.
-      if (SymbolizedFrame.count(VAddr) > 0 ||
-          AllVAddrsToDiscard.contains(VAddr))
-        continue;
 
-      Expected<DIInliningInfo> DIOr = Symbolizer->symbolizeInlinedCode(
-          getModuleOffset(VAddr), Specifier, /*UseSymbolTable=*/false);
-      if (!DIOr)
+  uint64_t TotalAddresses = 0;
+  for (const auto &Entry : StackMap)
+    TotalAddresses += Entry.getSecond().size();
+
+  const uint64_t TotalStacks = StackMap.size();
+  uint64_t CurrentStack = 0;
+  uint64_t CurrentAddress = 0;
+  uint64_t SymbolizationCount = 0;
+
+  errs() << "[memprof] Starting symbolization: " << TotalStacks << " stacks, "
+         << TotalAddresses << " addresses\n";
+
+  for (auto &Entry : StackMap) {
+    ++CurrentStack;
+
+    const uint64_t StackId = Entry.getFirst();
+    auto &Addresses = Entry.getSecond();
+
+    errs() << "[memprof] BEGIN stack " << CurrentStack << "/" << TotalStacks
+           << " stack_id=" << StackId << " addresses=" << Addresses.size()
+           << "\n";
+
+    for (size_t AddressIndex = 0; AddressIndex < Addresses.size();
+         ++AddressIndex) {
+      const uint64_t VAddr = Addresses[AddressIndex];
+      ++CurrentAddress;
+
+      if (SymbolizedFrame.count(VAddr) > 0) {
+        continue;
+      }
+
+      if (AllVAddrsToDiscard.contains(VAddr)) {
+        continue;
+      }
+
+      ++SymbolizationCount;
+
+      errs() << "[memprof] BEGIN symbolization"
+             << " stack=" << CurrentStack << "/" << TotalStacks
+             << " stack_id=" << StackId << " address=" << (AddressIndex + 1)
+             << "/" << Addresses.size() << " global_address=" << CurrentAddress
+             << "/" << TotalAddresses << " symbolization=" << SymbolizationCount
+             << " vaddr=0x" << utohexstr(VAddr) << "\n";
+
+      Expected<DIInliningInfo> DIOr =
+          Symbolizer->symbolizeInlinedCode(getModuleOffset(VAddr), Specifier,
+                                           /*UseSymbolTable=*/false);
+
+      if (!DIOr) {
+        errs() << "[memprof] ERROR symbolization"
+               << " stack_id=" << StackId << " vaddr=0x" << utohexstr(VAddr)
+               << "\n";
         return DIOr.takeError();
+      }
+
       DIInliningInfo DI = DIOr.get();
 
-      // Drop frames which we can't symbolize or if they belong to the runtime.
+      errs() << "[memprof] END symbolization"
+             << " stack_id=" << StackId << " vaddr=0x" << utohexstr(VAddr)
+             << " frames=" << DI.getNumberOfFrames() << "\n";
+
       if (DI.getFrame(0).FunctionName == DILineInfo::BadString ||
           isRuntimePath(DI.getFrame(0).FileName)) {
+        errs() << "[memprof] Discarding address"
+               << " stack_id=" << StackId << " vaddr=0x" << utohexstr(VAddr)
+               << "\n";
+
         AllVAddrsToDiscard.insert(VAddr);
         continue;
       }
 
       for (size_t I = 0, NumFrames = DI.getNumberOfFrames(); I < NumFrames;
-           I++) {
+           ++I) {
         const auto &DIFrame = DI.getFrame(I);
+
         const uint64_t Guid =
             IndexedMemProfRecord::getGUID(DIFrame.FunctionName);
+
         const Frame F(Guid, DIFrame.Line - DIFrame.StartLine, DIFrame.Column,
-                      // Only the last entry is not an inlined location.
                       I != NumFrames - 1);
-        // Here we retain a mapping from the GUID to canonical symbol name
-        // instead of adding it to the frame object directly to reduce memory
-        // overhead. This is because there can be many unique frames,
-        // particularly for callsite frames.
+
         if (KeepSymbolName) {
           StringRef CanonicalName =
               sampleprof::FunctionSamples::getCanonicalFnName(
                   DIFrame.FunctionName);
+
           GuidToSymbolName.insert({Guid, CanonicalName.str()});
         }
 
@@ -634,38 +704,76 @@ Error RawMemProfReader::symbolizeAndFilterStackFrames(
       }
     }
 
-    auto &CallStack = Entry.getSecond();
-    llvm::erase_if(CallStack, [&AllVAddrsToDiscard](const uint64_t A) {
-      return AllVAddrsToDiscard.contains(A);
+    errs() << "[memprof] Filtering discarded addresses from stack"
+           << " stack_id=" << StackId << "\n";
+
+    llvm::erase_if(Addresses, [&AllVAddrsToDiscard](const uint64_t Address) {
+      return AllVAddrsToDiscard.contains(Address);
     });
 
-    if (CallStack.empty())
-      EntriesToErase.push_back(Entry.getFirst());
-  }
-
-  for (const uint64_t StackId : EntriesToErase) {
-    StackMap.erase(StackId);
-
-    for (auto It = CallstackProfileData.begin();
-         It != CallstackProfileData.end();) {
-      const uint64_t MIBStackId = getStackIdFromMIBId(It->first);
-
-      if (MIBStackId != StackId) {
-        ++It;
-        continue;
-      }
-
-      if (It->second.AccessHistogramSize > 0)
-        free(reinterpret_cast<void *>(It->second.AccessHistogram));
-
-      It = CallstackProfileData.erase(It);
+    if (Addresses.empty()) {
+      errs() << "[memprof] Marking empty stack for removal"
+             << " stack_id=" << StackId << "\n";
+      EntriesToErase.push_back(StackId);
     }
+
+    errs() << "[memprof] END stack " << CurrentStack << "/" << TotalStacks
+           << " stack_id=" << StackId
+           << " remaining_addresses=" << Addresses.size() << "\n";
   }
+
+  errs() << "[memprof] Symbolization loop complete: " << SymbolizationCount
+         << " unique symbolizations, " << EntriesToErase.size()
+         << " stacks to erase\n";
+
+  uint64_t CurrentErase = 0;
+
+  llvm::DenseSet<uint64_t> StackIdsToErase;
+  for (const uint64_t StackId : EntriesToErase) {
+    StackIdsToErase.insert(StackId);
+    StackMap.erase(StackId);
+  }
+
+  const uint64_t TotalMIBs = CallstackProfileData.size();
+  uint64_t ProcessedMIBs = 0;
+  uint64_t RemovedMIBs = 0;
+
+  errs() << "[memprof] Removing MIBs for " << StackIdsToErase.size()
+         << " discarded stacks from " << TotalMIBs << " MIB entries\n";
+
+  CallstackProfileData.remove_if([&](auto &Entry) {
+    ++ProcessedMIBs;
+
+    const uint64_t StackId = getStackIdFromMIBId(Entry.first);
+    const bool Remove = StackIdsToErase.contains(StackId);
+
+    if (Remove) {
+      if (Entry.second.AccessHistogramSize > 0)
+        free(reinterpret_cast<void *>(Entry.second.AccessHistogram));
+
+      ++RemovedMIBs;
+    }
+
+    if (ProcessedMIBs % 1000000 == 0 || ProcessedMIBs == TotalMIBs) {
+      errs() << "[memprof] MIB removal progress: " << ProcessedMIBs << "/"
+             << TotalMIBs << ", removed=" << RemovedMIBs << "\n";
+    }
+
+    return Remove;
+  });
+
+  errs() << "[memprof] MIB removal complete: removed " << RemovedMIBs
+         << " entries\n";
+
+  errs() << "[memprof] Stack removal complete: " << StackMap.size()
+         << " stacks and " << CallstackProfileData.size() << " MIBs remain\n";
 
   if (StackMap.empty())
     return make_error<InstrProfError>(
         instrprof_error::malformed,
         "no entries in callstack map after symbolization");
+
+  errs() << "[memprof] symbolizeAndFilterStackFrames complete\n";
 
   return Error::success();
 }

@@ -69,8 +69,8 @@ void DIBuilder::finalize() {
 
   if (!AllEnumTypes.empty())
     CUNode->replaceEnumTypes(MDTuple::get(
-        VMContext, SmallVector<Metadata *, 16>(AllEnumTypes.begin(),
-                                               AllEnumTypes.end())));
+        VMContext,
+        SmallVector<Metadata *, 16>(AllEnumTypes.begin(), AllEnumTypes.end())));
 
   SmallVector<Metadata *, 16> RetainValues;
   // Declarations and definitions of the same type may be retained. Some
@@ -368,17 +368,18 @@ DIBuilder::createTemplateAlias(DIType *Ty, StringRef Name, DIFile *File,
 }
 
 DIDerivedType *DIBuilder::createHeapAlloc(DIType *FromTy, DIFile *File,
-                                          unsigned LineNo, DISubprogram *SP) {
-  auto *HeapAllocNode = DIDerivedType::get(
-      VMContext, dwarf::DW_TAG_GOOGLE_heapalloc, "", File, LineNo, SP, FromTy,
-      (uint64_t)0,  // SizeInBits
-      (uint32_t)0,  // AlignInBits
-      (uint64_t)0,  // OffsetInBits
-      std::nullopt, // DWARFAddressSpace
-      std::nullopt, // PtrAuthData / optional field
-      DINode::FlagZero);
+  unsigned LineNo, DISubprogram *SP) {
+  assert(SP && "Heap allocation requires a subprogram");
 
-  AllRetainTypes.emplace_back(HeapAllocNode);
+  StringRef FunctionName = SP->getLinkageName();
+  if (FunctionName.empty())
+  FunctionName = SP->getName();
+
+  auto *HeapAllocNode = DIDerivedType::get(
+  VMContext, dwarf::DW_TAG_GOOGLE_heapalloc, FunctionName, File, LineNo, SP,
+  FromTy, 0, 0, 0, std::nullopt, std::nullopt, DINode::FlagZero);
+
+  getSubprogramNodesTrackingVector(SP).emplace_back(HeapAllocNode);
   return HeapAllocNode;
 }
 
@@ -828,8 +829,7 @@ DIGlobalVariable *DIBuilder::createTempGlobalVariableFwdDecl(
 }
 
 static DILocalVariable *createLocalVariable(
-    LLVMContext &VMContext,
-    SmallVectorImpl<TrackingMDNodeRef> &PreservedNodes,
+    LLVMContext &VMContext, SmallVectorImpl<TrackingMDNodeRef> &PreservedNodes,
     DIScope *Context, StringRef Name, unsigned ArgNo, DIFile *File,
     unsigned LineNo, DIType *Ty, bool AlwaysPreserve, DINode::DIFlags Flags,
     uint32_t AlignInBits, DINodeArray Annotations = nullptr) {
@@ -872,7 +872,7 @@ DILocalVariable *DIBuilder::createParameterVariable(
 }
 
 DILabel *DIBuilder::createLabel(DIScope *Context, StringRef Name, DIFile *File,
-                                 unsigned LineNo, bool AlwaysPreserve) {
+                                unsigned LineNo, bool AlwaysPreserve) {
   auto *Scope = cast<DILocalScope>(Context);
   auto *Node = DILabel::get(VMContext, Scope, Name, File, LineNo);
 
@@ -890,7 +890,7 @@ DIExpression *DIBuilder::createExpression(ArrayRef<uint64_t> Addr) {
 }
 
 template <class... Ts>
-static DISubprogram *getSubprogram(bool IsDistinct, Ts &&...Args) {
+static DISubprogram *getSubprogram(bool IsDistinct, Ts &&... Args) {
   if (IsDistinct)
     return DISubprogram::getDistinct(std::forward<Ts>(Args)...);
   return DISubprogram::get(std::forward<Ts>(Args)...);
